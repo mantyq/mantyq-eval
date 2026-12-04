@@ -44,12 +44,6 @@ Baseline commit `8692ec9`. Two separate test hosts — not measured on the same 
 2. Physical InfiniBand/RoCE NICs and multi-GPU NVLink — relay/sharding ran over POSIX SHM and TCP loopback.
 3. GPU + `/dev/kvm` on the same box at the same time.
 
-## eval
 
-- `14` days, offline Ed25519 hard expiry
-- `1-2` non-prod staging hosts, no prod traffic
-- `$20k` (`$10k` upfront, `$10k` only if we clear your p99 and zero-bleed gate)
-- binary only, no source, no IP transfer, up to `5` hrs async support
-- full `$20k` credits toward an annual license (`$120k-$240k/yr`) if converted within `30` days
 
 Tarball requests -> `srijaanmandal@gmail.com`
