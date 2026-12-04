@@ -38,10 +38,3 @@ e17f212d49a7902d9c65dc1ad9148a0c3d3b9c49719281db197a85ab15f99e90  mantyq-cluster
 
 Both built 2x back-to-back bit-identically with `make package-cluster` from commit `8692ec9`.
 
-## eval terms
-
-14-day staging eval, `1-2` non-prod hosts, offline Ed25519 hard expiry, binary only, no IP transfer, up to `5` hrs async support.
-
-`$20k` (`$10k` upfront, `$10k` on clearing agreed p99 + zero-bleed gate). `100%` credits toward an annual license (`$120k-$240k/yr`) if converted within 30 days. Single-host option available on request.
-
-Contact -> `srijaanmandal@gmail.com`
