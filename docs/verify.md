@@ -53,11 +53,11 @@ nm -D --defined-only build/libmantyq_eval.so | grep ' T '
   mantyq_stage_weights_async@@MANTYQ_1.0
 ```
 
-## offline expiry semantics
+## offline NDA eval-window guard
 
-`make release-eval` embeds two compile-time constants (`MANTYQ_EVAL_ID` and `MANTYQ_EVAL_EXPIRY_EPOCH`) checked inside `mantyq_init()` against `clock_gettime(CLOCK_REALTIME)` with zero network calls:
+`make release-eval` embeds two compile-time constants (`MANTYQ_EVAL_ID` and `MANTYQ_EVAL_EXPIRY_EPOCH`) checked inside `mantyq_init()` against `clock_gettime(CLOCK_REALTIME)` with zero phone-home. This is strictly an offline NDA eval-window guard (not tamper-proof DRM):
 
 - **active window** (e.g. `MANTYQ_EVAL_EXPIRY_EPOCH=1893456000`): initializes normally and returns `MANTYQ_OK (0)`.
-- **expired window** (e.g. `MANTYQ_EVAL_EXPIRY_EPOCH=1`): refuses initialization before GPU allocation, prints `mantyq_init: eval build expired (...)`, sets `*out_eng = NULL`, and returns `MANTYQ_ERR_EXPIRED (-9)`.
+- **past eval window** (e.g. `MANTYQ_EVAL_EXPIRY_EPOCH=1`): refuses initialization before GPU allocation, prints `mantyq_init: eval build expired (...)`, sets `*out_eng = NULL`, and returns `MANTYQ_ERR_EXPIRED (-9)`.
 
 Eval binary requests -> `srijaan@proton.me`
