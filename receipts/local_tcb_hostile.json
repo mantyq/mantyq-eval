@@ -1,0 +1,15 @@
+{
+  "suite": "local_tcb_hostile",
+  "all_passed": true,
+  "failures": 0,
+  "clean_ram_hash": "0xb1c84d1132e04a3f",
+  "tests": {
+    "1_infinite_loop_watchdog": {"pass": true, "timeout_ms": 50, "exec_ms": 50.080, "wall_ms": 50.202},
+    "2_full_ram_spray_restore": {"pass": true, "dirty_pages": 757, "reset_ms": 0.630, "bit_identical": true},
+    "3_malicious_oob_pio500": {"pass": true, "cases_passed": 3},
+    "4_unmapped_mmio_illegal_pio": {"pass": true, "mmio_status": -8, "pio_status": -8, "fault501_status": -7},
+    "5_seccomp_sigsys_respawn": {"pass": true, "signal": 31, "respawn_ok": true},
+    "6_sequential_state_leak": {"pass": true, "checked_bytes": 128, "leaked_bytes": 0},
+    "7_ns_fallback_worker": {"pass": true}
+  }
+}

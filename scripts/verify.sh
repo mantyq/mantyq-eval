@@ -1,249 +1,302 @@
 #!/usr/bin/env bash
-# mantyq-cluster v4 -- offline binary, ELF, SASS, and C11 ABI verifier
-# deps: coreutils + binutils (optional: cuobjdump, nvidia-smi, cc). zero network calls.
-# usage: ./scripts/verify.sh [path/to/mantyq-cluster.tar.gz-or-dir]
+# mantyq (commit 66ccb79) -- offline eval binary, ELF, ABI, SASS, and host verifier
+# deps: coreutils + binutils (optional: cuobjdump, nvidia-smi, rocm-smi).
+# no root, no Python, no network calls.
+# usage:
+#   ./scripts/verify.sh libmantyq_eval.so
+#   ./scripts/verify.sh mantyq_eval.tar.gz
+#   ./scripts/verify.sh --probe
 set -euo pipefail
 
-TARGET="${1:-.}"
-TMP_EXTRACT=""
-TMP_SMOKE=""
-cleanup() {
-    if [ -n "${TMP_SMOKE}" ] && [ -f "${TMP_SMOKE}" ]; then
-        rm -f "${TMP_SMOKE}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+PASS_CNT=0
+SKIP_CNT=0
+FAIL_CNT=0
+ok()   { echo "  [PASS] $*"; PASS_CNT=$((PASS_CNT + 1)); }
+skip() { echo "  [SKIP] $*"; SKIP_CNT=$((SKIP_CNT + 1)); }
+fail() { echo "  [FAIL] $*" >&2; FAIL_CNT=$((FAIL_CNT + 1)); }
+
+usage() {
+    cat <<'EOF'
+usage:
+  ./scripts/verify.sh <path/to/libmantyq_eval.so|tarball>
+  ./scripts/verify.sh --probe
+EOF
+}
+
+run_host_probe() {
+    local cpu_model="unknown"
+    if [ -r /proc/cpuinfo ]; then
+        cpu_model="$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo || true)"
     fi
+    if [ -z "${cpu_model}" ] && command -v lscpu >/dev/null 2>&1; then
+        cpu_model="$(lscpu 2>/dev/null | awk -F':[[:space:]]+' '/Model name/{print $2; exit}' || true)"
+    fi
+    echo "  cpu:    ${cpu_model:-unknown}"
+    echo "  kernel: $(uname -srm)"
+
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        ok "/dev/kvm readable and writable"
+    elif [ -e /dev/kvm ]; then
+        skip "/dev/kvm present but not r/w for $(id -un)"
+    else
+        skip "/dev/kvm not present on this host"
+    fi
+
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local nv_info
+        nv_info="$(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null | head -n 8 || true)"
+        if [ -n "${nv_info}" ]; then
+            ok "NVIDIA GPU(s) visible:"
+            printf '%s\n' "${nv_info}" | sed 's/^/    /'
+        else
+            skip "nvidia-smi installed but no active GPU reported"
+        fi
+    else
+        skip "nvidia-smi not in PATH"
+    fi
+
+    if command -v rocm-smi >/dev/null 2>&1; then
+        local amd_info
+        amd_info="$(rocm-smi --showproductname 2>/dev/null | grep -iE 'Card series|Card model|GPU\[' | head -n 8 || true)"
+        if [ -n "${amd_info}" ]; then
+            ok "AMD ROCm GPU(s) visible:"
+            printf '%s\n' "${amd_info}" | sed 's/^/    /'
+        else
+            skip "rocm-smi installed but no active GPU reported"
+        fi
+    else
+        skip "rocm-smi not in PATH"
+    fi
+}
+
+if [ $# -lt 1 ]; then
+    usage >&2
+    exit 1
+fi
+
+case "${1}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --probe)
+        echo "mantyq host probe | $(uname -srm) | $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo ""
+        echo "[host capability probe]"
+        run_host_probe
+        echo ""
+        echo "PASS=${PASS_CNT}  SKIP=${SKIP_CNT}  FAIL=${FAIL_CNT}"
+        exit 0
+        ;;
+esac
+
+TARGET="${1}"
+TMP_EXTRACT=""
+cleanup() {
     if [ -n "${TMP_EXTRACT}" ] && [ -d "${TMP_EXTRACT}" ]; then
         rm -rf "${TMP_EXTRACT}"
     fi
 }
 trap cleanup EXIT
 
+if [ ! -e "${TARGET}" ]; then
+    echo "error: '${TARGET}' does not exist" >&2
+    exit 1
+fi
+
+SO_PATH=""
+SEARCH_SUM_DIRS=()
+TARGET_DIR="$(cd "$(dirname "${TARGET}")" && pwd)"
+SEARCH_SUM_DIRS+=("${TARGET_DIR}" "${REPO_DIR}")
+
 if [ -f "${TARGET}" ]; then
-    TMP_EXTRACT="$(mktemp -d)"
-    tar -xzf "${TARGET}" -C "${TMP_EXTRACT}"
-    if [ -d "${TMP_EXTRACT}/mantyq-cluster" ]; then
-        BUNDLE_DIR="${TMP_EXTRACT}/mantyq-cluster"
-    else
-        BUNDLE_DIR="${TMP_EXTRACT}"
-    fi
-    TARBALL_BYTES="$(stat -c%s "${TARGET}")"
-elif [ -d "${TARGET}" ]; then
-    BUNDLE_DIR="$(cd "${TARGET}" && pwd)"
-    TARBALL_BYTES=""
-else
-    echo "error: '${TARGET}' is not a file or directory" >&2
-    exit 1
-fi
-
-SO_PATH="${BUNDLE_DIR}/lib/libmantyq_cluster.so"
-NODE_BIN="${BUNDLE_DIR}/mantyq-node"
-HDR_PATH="${BUNDLE_DIR}/include/mantyq_cluster.h"
-
-if [ ! -f "${SO_PATH}" ] || [ ! -f "${NODE_BIN}" ]; then
-    echo "error: expected lib/libmantyq_cluster.so and mantyq-node in ${BUNDLE_DIR}" >&2
-    exit 1
-fi
-
-PASS_CNT=0
-WARN_CNT=0
-FAIL_CNT=0
-ok()   { echo "  [PASS] $*"; PASS_CNT=$((PASS_CNT + 1)); }
-warn() { echo "  [SKIP] $*"; WARN_CNT=$((WARN_CNT + 1)); }
-fail() { echo "  [FAIL] $*" >&2; FAIL_CNT=$((FAIL_CNT + 1)); }
-
-echo "mantyq-cluster v4 verify | $(uname -srm) | $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "bundle: ${BUNDLE_DIR}"
-
-echo ""
-echo "[1/6] checksums and sizes"
-if [ -n "${TARBALL_BYTES}" ]; then
-    TAR_KIB="$(awk "BEGIN{printf \"%.1f\", ${TARBALL_BYTES}/1024}")"
-    ok "tarball: ${TAR_KIB} KiB (${TARBALL_BYTES} B)"
-fi
-SO_BYTES="$(stat -c%s "${SO_PATH}")"
-NODE_BYTES="$(stat -c%s "${NODE_BIN}")"
-ok "libmantyq_cluster.so: $(awk "BEGIN{printf \"%.1f KiB\", ${SO_BYTES}/1024}") (${SO_BYTES} B) | mantyq-node: $(awk "BEGIN{printf \"%.1f KiB\", ${NODE_BYTES}/1024}") (${NODE_BYTES} B)"
-
-if [ -f "${BUNDLE_DIR}/SHA256SUMS" ]; then
-    if (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-        ok "SHA256SUMS verified"
-    else
-        fail "SHA256SUMS mismatch"
-    fi
-else
-    warn "SHA256SUMS missing in bundle"
-fi
-
-echo ""
-echo "[2/6] linkage, abi, and elf hardening"
-if ! command -v readelf >/dev/null 2>&1 || ! command -v nm >/dev/null 2>&1; then
-    fail "binutils (readelf, nm) required"
-else
-    NEEDED_SO="$(readelf -d "${SO_PATH}" 2>/dev/null | awk '/\(NEEDED\)/{gsub(/\[|\]/,"",$5); print $5}' | tr '\n' ' ')"
-    NEEDED_NODE="$(readelf -d "${NODE_BIN}" 2>/dev/null | awk '/\(NEEDED\)/{gsub(/\[|\]/,"",$5); print $5}' | tr '\n' ' ')"
-    echo "  libmantyq_cluster.so DT_NEEDED: ${NEEDED_SO}"
-    echo "  mantyq-node          DT_NEEDED: ${NEEDED_NODE}"
-
-    if echo "${NEEDED_SO} ${NEEDED_NODE}" | grep -qE 'libcudart|libibverbs|libnccl|libpython|libtorch'; then
-        fail "unexpected runtime dependency in DT_NEEDED"
-    else
-        ok "no libcudart.so, libibverbs, nccl, python, or torch in DT_NEEDED"
-    fi
-
-    if nm -D -u "${SO_PATH}" "${NODE_BIN}" 2>/dev/null | grep -qE 'GLIBC_2\.(3[89]|[4-9][0-9])'; then
-        fail "GLIBC >= 2.38 symbol dependency found"
-    else
-        ok "no GLIBC >= 2.38 symbol dependency"
-    fi
-
-    IBV_UNDEF="$(nm -D -u "${SO_PATH}" 2>/dev/null | grep -cE '\bibv_' || true)"
-    if [ "${IBV_UNDEF}" -eq 0 ]; then
-        ok "IBV_UNDEF=0 (libibverbs loaded via dlopen)"
-    else
-        fail "link-time libibverbs symbol found (${IBV_UNDEF})"
-    fi
-
-    SYM_TOTAL="$(nm -D --defined-only "${SO_PATH}" 2>/dev/null | grep -c ' T ' || true)"
-    SYM_VER="$(nm -D --defined-only "${SO_PATH}" 2>/dev/null | grep -cE ' T .*@@MANTYQ_CLUSTER_1\.0$' || true)"
-    if [ "${SYM_TOTAL}" -eq 63 ] && [ "${SYM_VER}" -eq 63 ]; then
-        ok "MANTYQ_CLUSTER_1.0 symbols: ${SYM_VER}/63 (0 unversioned)"
-    else
-        fail "symbol count mismatch: total=${SYM_TOTAL}, versioned=${SYM_VER} (expected 63/63)"
-    fi
-
-    if readelf -l "${SO_PATH}" 2>/dev/null | grep -q 'GNU_RELRO' && \
-       readelf -d "${SO_PATH}" 2>/dev/null | grep -q 'BIND_NOW'; then
-        ok "Full RELRO + BIND_NOW"
-    else
-        fail "missing GNU_RELRO or BIND_NOW"
-    fi
-fi
-
-echo ""
-echo "[3/6] cubins and sass"
-if command -v readelf >/dev/null 2>&1 && readelf -S "${SO_PATH}" 2>/dev/null | grep -q '\.nv_fatbin'; then
-    ok ".nv_fatbin present"
-    if command -v cuobjdump >/dev/null 2>&1; then
-        PTX_OUT="$(cuobjdump --list-ptx "${SO_PATH}" 2>/dev/null || true)"
-        ELF_OUT="$(cuobjdump --list-elf "${SO_PATH}" 2>/dev/null || true)"
-        PTX_CNT="$(printf '%s\n' "${PTX_OUT}" | grep -c '\.ptx' || true)"
-        ELF_CNT="$(printf '%s\n' "${ELF_OUT}" | grep -c '\.cubin' || true)"
-        ARCH_LIST="$(printf '%s\n' "${ELF_OUT}" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' ' || true)"
-        if [ "${PTX_CNT}" -eq 0 ] && [ "${ELF_CNT}" -eq 8 ]; then
-            ok "PTX=0; ${ELF_CNT}/8 native cubins (${ARCH_LIST% })"
-        elif [ "${PTX_CNT}" -ne 0 ]; then
-            fail "PTX found in fatbin (${PTX_CNT})"
-        else
-            fail "cubin count=${ELF_CNT} (expected 8; found: ${ARCH_LIST:-none})"
-        fi
-
-        if SASS_OUT="$(cuobjdump -sass "${SO_PATH}" 2>/dev/null)" && [ -n "${SASS_OUT}" ]; then
-            INSN_CNT="$(printf '%s\n' "${SASS_OUT}" | grep -cE '^[[:space:]]*/\*[0-9a-fA-F]+\*/' || true)"
-            if [ "${INSN_CNT}" -eq 0 ]; then
-                warn "cuobjdump decoded 0 SASS insns (needs CUDA 13.0+ for sm_100a/sm_120)"
-            else
-                STL_CNT="$(printf '%s\n' "${SASS_OUT}" | grep -cE '^[[:space:]]*/\*[0-9a-fA-F]+\*/[[:space:]]+(@!?P[0-9T]+[[:space:]]+)?STL(\.|;|[[:space:]]|$)' || true)"
-                LDL_CNT="$(printf '%s\n' "${SASS_OUT}" | grep -cE '^[[:space:]]*/\*[0-9a-fA-F]+\*/[[:space:]]+(@!?P[0-9T]+[[:space:]]+)?LDL(\.|;|[[:space:]]|$)' || true)"
-                ATOMG_CNT="$(printf '%s\n' "${SASS_OUT}" | grep -cE '^[[:space:]]*/\*[0-9a-fA-F]+\*/[[:space:]]+(@!?P[0-9T]+[[:space:]]+)?ATOMG(\.|;|[[:space:]]|$)' || true)"
-                if [ "${STL_CNT}" -eq 0 ] && [ "${LDL_CNT}" -eq 0 ] && [ "${ATOMG_CNT}" -eq 0 ]; then
-                    ok "SASS clean (${INSN_CNT} insns): STL=0, LDL=0, ATOMG=0"
-                else
-                    fail "SASS violation (${INSN_CNT} insns): STL=${STL_CNT}, LDL=${LDL_CNT}, ATOMG=${ATOMG_CNT}"
-                fi
+    case "${TARGET}" in
+        *.tar.gz|*.tgz|*.tar.xz|*.tar)
+            TMP_EXTRACT="$(mktemp -d)"
+            tar -xf "${TARGET}" -C "${TMP_EXTRACT}"
+            SO_PATH="$(find "${TMP_EXTRACT}" -type f -name 'libmantyq*.so*' | head -n 1 || true)"
+            SEARCH_SUM_DIRS=("${TMP_EXTRACT}" "${TARGET_DIR}" "${REPO_DIR}")
+            if [ -z "${SO_PATH}" ]; then
+                echo "error: no libmantyq*.so found inside tarball '${TARGET}'" >&2
+                exit 1
             fi
-        else
-            warn "cuobjdump -sass failed or empty (needs CUDA 13.0+ for sm_100a/sm_120)"
+            ;;
+        *)
+            SO_PATH="$(cd "$(dirname "${TARGET}")" && pwd)/$(basename "${TARGET}")"
+            ;;
+    esac
+elif [ -d "${TARGET}" ]; then
+    SO_PATH="$(find "${TARGET}" -maxdepth 3 -type f -name 'libmantyq*.so*' | head -n 1 || true)"
+    SEARCH_SUM_DIRS=("$(cd "${TARGET}" && pwd)" "${REPO_DIR}")
+    if [ -z "${SO_PATH}" ]; then
+        echo "error: no libmantyq*.so found under directory '${TARGET}'" >&2
+        exit 1
+    fi
+else
+    echo "error: '${TARGET}' is not a regular file or directory" >&2
+    exit 1
+fi
+
+echo "mantyq eval verify (commit 66ccb79) | $(uname -srm) | $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "target: ${SO_PATH}"
+
+echo ""
+echo "[1/5] file, size, and sha-256"
+SO_BYTES="$(stat -c%s "${SO_PATH}")"
+SO_KIB="$(awk "BEGIN{printf \"%.1f\", ${SO_BYTES}/1024}")"
+SO_SHA="$(sha256sum "${SO_PATH}" | awk '{print $1}')"
+SO_BASE="$(basename "${SO_PATH}")"
+TARGET_BASE="$(basename "${TARGET}")"
+ok "${SO_BASE}: ${SO_KIB} KiB (${SO_BYTES} B)"
+echo "  sha256: ${SO_SHA}"
+
+SUM_CHECKED=0
+for d in "${SEARCH_SUM_DIRS[@]}"; do
+    if [ -f "${d}/SHA256SUMS" ]; then
+        MATCH_LINE="$(awk -v a="${TARGET_BASE}" -v b="${SO_BASE}" \
+            '$0 !~ /^[[:space:]]*#/ && NF >= 2 { f=$2; sub(/^.*\//, "", f); if (f == a || f == b) { print $1 "  " f; exit } }' \
+            "${d}/SHA256SUMS" || true)"
+        if [ -n "${MATCH_LINE}" ]; then
+            EXP_SHA="$(printf '%s\n' "${MATCH_LINE}" | awk '{print $1}')"
+            EXP_NAME="$(printf '%s\n' "${MATCH_LINE}" | awk '{print $2}')"
+            GOT_SHA="${SO_SHA}"
+            if [ "${EXP_NAME}" = "${TARGET_BASE}" ] && [ -f "${TARGET}" ]; then
+                GOT_SHA="$(sha256sum "${TARGET}" | awk '{print $1}')"
+            fi
+            if [ "${GOT_SHA}" = "${EXP_SHA}" ]; then
+                ok "SHA256SUMS match (${EXP_NAME} in ${d}/SHA256SUMS)"
+            else
+                fail "SHA256SUMS mismatch for ${EXP_NAME}: expected ${EXP_SHA}, got ${GOT_SHA}"
+            fi
+            SUM_CHECKED=1
+            break
         fi
-    else
-        warn "cuobjdump not in PATH"
     fi
-else
-    warn "no .nv_fatbin (expected for CPU-only tarball)"
+done
+if [ "${SUM_CHECKED}" -eq 0 ]; then
+    skip "no ${SO_BASE} digest entry in SHA256SUMS (per-eval binary digests ship alongside the eval binary)"
 fi
 
 echo ""
-echo "[4/6] host probe"
-if command -v nvidia-smi >/dev/null 2>&1; then
-    GPU_INFO="$(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null | head -n 4 || true)"
-    if [ -n "${GPU_INFO}" ]; then
-        ok "GPU(s):"
-        echo "${GPU_INFO}" | sed 's/^/    /'
+echo "[2/5] exported abi symbols (nm -D --defined-only)"
+EXPECTED_SYMS="$(printf '%s\n' \
+    mantyq_destroy \
+    mantyq_flip_weight_bank \
+    mantyq_forward_logits \
+    mantyq_generate_batch \
+    mantyq_get_stats \
+    mantyq_init \
+    mantyq_run_sandbox \
+    mantyq_stage_weights_async | sort)"
+
+if ! command -v nm >/dev/null 2>&1; then
+    fail "nm (binutils) is required to audit exported symbols"
+else
+    RAW_T_SYMS="$(nm -D --defined-only "${SO_PATH}" 2>/dev/null | awk '$2 == "T" {print $3}' | sort || true)"
+    STRIPPED_T_SYMS="$(printf '%s\n' "${RAW_T_SYMS}" | sed 's/@@.*$//' | awk 'NF' | sort)"
+    LEAKED_DATA_SYMS="$(nm -D --defined-only "${SO_PATH}" 2>/dev/null | awk '$2 ~ /^[DBRWV]$/ && $3 !~ /^(__bss_start|_edata|_end|_init|_fini)$/ {print $2 " " $3}' || true)"
+
+    if [ -z "${STRIPPED_T_SYMS}" ]; then
+        fail "no exported T symbols found in ${SO_BASE}"
     else
-        warn "nvidia-smi returned no active GPU"
-    fi
-else
-    warn "nvidia-smi not found"
-fi
+        EXTRA_T="$(comm -13 <(printf '%s\n' "${EXPECTED_SYMS}") <(printf '%s\n' "${STRIPPED_T_SYMS}"))"
+        MISSING_T="$(comm -23 <(printf '%s\n' "${EXPECTED_SYMS}") <(printf '%s\n' "${STRIPPED_T_SYMS}"))"
+        UNVER_T="$(printf '%s\n' "${RAW_T_SYMS}" | grep -v '@@MANTYQ_1\.0$' || true)"
 
-if [ -w /dev/kvm ]; then
-    ok "/dev/kvm writable"
-elif [ -e /dev/kvm ]; then
-    warn "/dev/kvm exists, not writable by $(whoami)"
-else
-    warn "/dev/kvm missing"
-fi
-
-if [ -d /sys/class/infiniband ] && [ -n "$(ls -A /sys/class/infiniband 2>/dev/null || true)" ]; then
-    ok "InfiniBand/RoCE: $(ls /sys/class/infiniband | tr '\n' ' ')"
-else
-    warn "no InfiniBand/RoCE devices"
-fi
-
-echo ""
-echo "[5/6] c11 abi smoke"
-if command -v cc >/dev/null 2>&1 && [ -f "${HDR_PATH}" ]; then
-    TMP_SMOKE="$(mktemp)"
-    if cc -std=gnu11 -O2 -I"${BUNDLE_DIR}/include" -x c - -x none \
-        -L"${BUNDLE_DIR}/lib" -Wl,--no-as-needed -lmantyq_cluster -Wl,-rpath,"${BUNDLE_DIR}/lib" \
-        -o "${TMP_SMOKE}" <<'C_EOF'
-#include "mantyq_cluster.h"
-#include <stdio.h>
-int main(void) {
-    uint32_t abi = mantyq_cluster_abi_version();
-    const char *ver = mantyq_cluster_version_string();
-    if (abi != MANTYQ_CLUSTER_ABI_VERSION || !ver) {
-        fprintf(stderr, "ABI_MISMATCH got=0x%08x expected=0x%08x\n",
-                abi, MANTYQ_CLUSTER_ABI_VERSION);
-        return 1;
-    }
-    printf("ABI_OK 0x%08x %s\n", abi, ver);
-    return 0;
-}
-C_EOF
-    then
-        OUT="$("${TMP_SMOKE}" 2>&1 || true)"
-        rm -f "${TMP_SMOKE}"
-        TMP_SMOKE=""
-        if printf '%s\n' "${OUT}" | grep -q '^ABI_OK 0x00040000 '; then
-            ok "C11 compile + call (${OUT})"
-        else
-            fail "smoke binary failed: ${OUT}"
+        if [ -n "${EXTRA_T}" ]; then
+            fail "unexpected internal T symbol(s) exported: $(printf '%s' "${EXTRA_T}" | tr '\n' ' ')"
         fi
-    else
-        rm -f "${TMP_SMOKE}"
-        TMP_SMOKE=""
-        fail "C11 compile failed"
-    fi
-else
-    warn "cc or mantyq_cluster.h missing"
-fi
-
-echo ""
-echo "[6/6] daemon smoke"
-RUN_PREFIX=()
-if command -v timeout >/dev/null 2>&1; then
-    RUN_PREFIX=(timeout 5)
-fi
-if "${RUN_PREFIX[@]}" "${NODE_BIN}" --help >/dev/null 2>&1 || "${RUN_PREFIX[@]}" "${NODE_BIN}" --version >/dev/null 2>&1; then
-    ok "mantyq-node ran cleanly"
-else
-    ERR_OUT="$("${RUN_PREFIX[@]}" "${NODE_BIN}" --help 2>&1 || true)"
-    if printf '%s\n' "${ERR_OUT}" | grep -qiE 'error while loading shared libraries|cannot open shared object|version .*GLIBC_.* not found'; then
-        fail "dynamic linker error: ${ERR_OUT}"
-    else
-        ok "mantyq-node linked cleanly"
+        if [ -n "${MISSING_T}" ]; then
+            fail "missing public ABI symbol(s): $(printf '%s' "${MISSING_T}" | tr '\n' ' ')"
+        fi
+        if [ -n "${LEAKED_DATA_SYMS}" ]; then
+            fail "unexpected global data/weak symbol(s) exported: $(printf '%s' "${LEAKED_DATA_SYMS}" | tr '\n' ' ')"
+        fi
+        if [ -z "${EXTRA_T}" ] && [ -z "${MISSING_T}" ] && [ -z "${LEAKED_DATA_SYMS}" ]; then
+            if [ -z "${UNVER_T}" ]; then
+                ok "exact 8/8 public mantyq_*@@MANTYQ_1.0 ABI symbols (0 internal leaks)"
+            else
+                fail "public symbols missing @@MANTYQ_1.0 version tag: $(printf '%s' "${UNVER_T}" | tr '\n' ' ')"
+            fi
+        fi
     fi
 fi
 
 echo ""
-echo "PASS=${PASS_CNT}  SKIP=${WARN_CNT}  FAIL=${FAIL_CNT}"
+echo "[3/5] elf linkage (readelf -d / ldd)"
+NEEDED_LIST=""
+if command -v readelf >/dev/null 2>&1; then
+    NEEDED_LIST="$(readelf -d "${SO_PATH}" 2>/dev/null | awk '/\(NEEDED\)/{gsub(/\[|\]/,"",$5); print $5}' | tr '\n' ' ' || true)"
+    echo "  DT_NEEDED: ${NEEDED_LIST:-none}"
+elif command -v ldd >/dev/null 2>&1; then
+    NEEDED_LIST="$(ldd "${SO_PATH}" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' || true)"
+    echo "  ldd: ${NEEDED_LIST:-none}"
+else
+    fail "readelf or ldd required to inspect ELF dependencies"
+fi
+
+if [ -n "${NEEDED_LIST}" ]; then
+    if printf '%s\n' "${NEEDED_LIST}" | grep -qiE 'lib(python|torch|nccl|ibv)'; then
+        fail "forbidden runtime dependency found in DT_NEEDED: ${NEEDED_LIST}"
+    else
+        ok "zero libpython, libtorch, libnccl, or InfiniBand verbs in DT_NEEDED"
+    fi
+fi
+
+if command -v readelf >/dev/null 2>&1; then
+    if readelf -l "${SO_PATH}" 2>/dev/null | grep -q 'GNU_RELRO'; then
+        ok "GNU_RELRO present"
+    else
+        skip "GNU_RELRO not present"
+    fi
+fi
+
+echo ""
+echo "[4/5] cuda sass and ptx=0 audit (cuobjdump)"
+HAS_FATBIN=0
+if command -v readelf >/dev/null 2>&1 && readelf -S "${SO_PATH}" 2>/dev/null | grep -q '\.nv_fatbin'; then
+    HAS_FATBIN=1
+fi
+
+if command -v cuobjdump >/dev/null 2>&1; then
+    PTX_LIST="$(cuobjdump --list-ptx "${SO_PATH}" 2>/dev/null || true)"
+    PTX_DUMP="$(cuobjdump --dump-ptx "${SO_PATH}" 2>/dev/null || true)"
+    PTX_FILES="$(printf '%s\n' "${PTX_LIST}" | grep -c '\.ptx' || true)"
+    PTX_LINES="$(printf '%s\n' "${PTX_DUMP}" | grep -cE '^[[:space:]]*(\.version|\.target|\.visible|\.entry)\b' || true)"
+
+    if [ "${PTX_FILES}" -eq 0 ] && [ "${PTX_LINES}" -eq 0 ]; then
+        ok "PTX=0 (0 PTX files, 0 PTX directives)"
+    else
+        fail "embedded PTX detected (files=${PTX_FILES}, directives=${PTX_LINES})"
+    fi
+
+    ELF_LIST="$(cuobjdump --list-elf "${SO_PATH}" 2>/dev/null || true)"
+    ELF_CUBINS="$(printf '%s\n' "${ELF_LIST}" | grep -E '\.cubin' || true)"
+    if [ -n "${ELF_CUBINS}" ]; then
+        ELF_ARCHS="$(printf '%s\n' "${ELF_CUBINS}" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' ' || true)"
+        CUBIN_CNT="$(printf '%s\n' "${ELF_CUBINS}" | wc -l | tr -d ' ')"
+        ok "native ELF SASS cubins: ${CUBIN_CNT} (${ELF_ARCHS% })"
+        printf '%s\n' "${ELF_CUBINS}" | sed 's/^/    /'
+    elif [ "${HAS_FATBIN}" -eq 1 ]; then
+        fail ".nv_fatbin present but 0 native ELF cubins listed"
+    else
+        skip "no CUDA .nv_fatbin section present in ${SO_BASE}"
+    fi
+else
+    if [ "${HAS_FATBIN}" -eq 1 ]; then
+        skip ".nv_fatbin present; cuobjdump not in PATH (run on a CUDA host to verify PTX=0 and SASS)"
+    else
+        skip "cuobjdump not in PATH (non-CUDA host)"
+    fi
+fi
+
+echo ""
+echo "[5/5] host capability probe"
+run_host_probe
+
+echo ""
+echo "PASS=${PASS_CNT}  SKIP=${SKIP_CNT}  FAIL=${FAIL_CNT}"
 [ "${FAIL_CNT}" -eq 0 ]

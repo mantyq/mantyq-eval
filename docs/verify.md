@@ -1,40 +1,63 @@
 # verify
 
-`scripts/verify.sh` audits a `mantyq-cluster` release tarball offline. No root, no Python, no network calls.
+`scripts/verify.sh` audits an air-gapped `libmantyq_eval.so` (or a tarball containing it) offline. No root, no Python, no network calls.
 
-```bash
+```sh
 sha256sum -c --ignore-missing SHA256SUMS
 chmod +x scripts/verify.sh
-./scripts/verify.sh mantyq-cluster.tar.gz        # CPU/KVM (140.9 KiB / 144,297 B)
-./scripts/verify.sh mantyq-cluster-cuda.tar.gz   # CUDA multi-arch (576.5 KiB / 590,321 B)
+./scripts/verify.sh libmantyq_eval.so        # direct shared object audit
+./scripts/verify.sh mantyq_eval.tar.gz       # tarball containing libmantyq_eval.so
+./scripts/verify.sh --probe                  # host capability probe only
 ```
 
-Note -> this checks packaging, ELF linkage, SASS, and C11 ABI only. It does not run latency benchmarks (`test_kvm_microvm`, `test_rdma_swap_cuda`, `test_cluster_e2e` ship with the staging eval).
+Note -> `verify.sh` checks packaging, checksums, exported ABI symbols, ELF linkage, `PTX=0`/SASS cubins, and host readiness. Latency and parity receipts from `commit 66ccb79` live under [`receipts/`](../receipts/).
 
 ## checks
 
-1. **checksums & sizes** -> verifies internal `SHA256SUMS` plus exact tarball, `libmantyq_cluster.so`, and `mantyq-node` byte sizes.
-2. **linkage & hardening** -> `readelf` + `nm` check:
-   - `0` `libcudart.so` (`libcudart_static.a` linked statically on CUDA)
-   - `0` link-time `libibverbs` (`IBV_UNDEF=0`, loaded via `dlopen`)
-   - `0` NCCL, Python, PyTorch
-   - no `GLIBC >= 2.38` symbol requirement
-   - Full RELRO + `BIND_NOW`
-   - `63/63` defined `T` symbols tagged `@@MANTYQ_CLUSTER_1.0` (`0` unversioned leaks)
-   - expected `DT_NEEDED` -> CPU `.so` (`242.2 KiB` / `248,032 B`): `libm.so.6`, `libc.so.6` · CUDA `.so` (`2,262.5 KiB` / `2,316,816 B`): `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6` · `mantyq-node`: `libmantyq_cluster.so`, `libc.so.6` (adds unused `libm.so.6` on CPU)
-3. **cubins & SASS** -> if `.nv_fatbin` is present and `cuobjdump` is installed:
-   - `8/8` native ELF cubins (`sm_80`, `sm_90a`, `sm_100a`, `sm_120`), `PTX=0`
-   - `STL=0`, `LDL=0`, `ATOMG=0` across decoded SASS lines (needs CUDA 13.0+ `cuobjdump` for `sm_100a`/`sm_120`; older toolkits skip instead of faking pass)
-4. **host probe** -> prints `nvidia-smi`, `/dev/kvm` r/w status, and `/sys/class/infiniband`.
-5. **C11 ABI smoke** -> compiles a small C11 binary with `-Wl,--no-as-needed -lmantyq_cluster` and calls `mantyq_cluster_abi_version()` (`0x00040000`) and `mantyq_cluster_version_string()` (`4.0.0-cluster`).
-6. **daemon smoke** -> runs `mantyq-node` with a 5s timeout to confirm dynamic loader resolves cleanly.
+1. **file, size & SHA-256** -> confirms the file exists, prints exact byte size and SHA-256 digest, and checks against `SHA256SUMS` if a matching filename entry is present.
+2. **exported dynamic ABI symbols (`nm -D --defined-only`)** -> asserts that every defined global `T` symbol in `libmantyq_eval.so` matches the exact `8`-symbol `MANTYQ_1.0` public surface from [`include/mantyq.h`](../include/mantyq.h):
+   - `mantyq_init@@MANTYQ_1.0`
+   - `mantyq_destroy@@MANTYQ_1.0`
+   - `mantyq_stage_weights_async@@MANTYQ_1.0`
+   - `mantyq_flip_weight_bank@@MANTYQ_1.0`
+   - `mantyq_generate_batch@@MANTYQ_1.0`
+   - `mantyq_forward_logits@@MANTYQ_1.0`
+   - `mantyq_get_stats@@MANTYQ_1.0`
+   - `mantyq_run_sandbox@@MANTYQ_1.0`
+   Fails immediately if any expected symbol is missing or if any internal symbol leaks into the dynamic symbol table.
+3. **ELF linkage (`readelf -d` / `ldd`)** -> prints `DT_NEEDED` dependencies and asserts zero `libpython`, `libtorch`, `libnccl`, or InfiniBand verbs libraries.
+4. **CUDA SASS & `PTX=0` (`cuobjdump`)** -> when `cuobjdump` is present on the host:
+   - runs `cuobjdump --dump-ptx` and `cuobjdump --list-ptx` and asserts `PTX=0` lines (pure SASS build with `-gencode arch=compute_120,code=sm_120`, no `-lineinfo`).
+   - runs `cuobjdump --list-elf` and reports all embedded native ELF cubin architectures (e.g. `libmantyq_eval.1.sm_120.cubin`, `libmantyq_eval.2.sm_120.cubin`).
+   - skips cleanly without failing when run offline on a non-CUDA host.
+5. **host capability probe** -> reports CPU model, kernel version, `/dev/kvm` read/write availability, and `nvidia-smi` / `rocm-smi` GPU visibility without failing on CPU-only hosts.
 
-## reference digests
+## reference audit output (`make release-eval CUDA_ARCH=sm_120`, commit `66ccb79`)
 
 ```text
-019725ad4f52f003d764426a428e2021f1fb145d3ee5eb78ae65a9e68889c1be  mantyq-cluster.tar.gz
-e17f212d49a7902d9c65dc1ad9148a0c3d3b9c49719281db197a85ab15f99e90  mantyq-cluster-cuda.tar.gz
+cuobjdump --list-ptx build/libmantyq_eval.so | wc -l
+  -> 0 (No PTX file found to extract)
+
+cuobjdump --list-elf build/libmantyq_eval.so
+  -> libmantyq_eval.1.sm_120.cubin
+  -> libmantyq_eval.2.sm_120.cubin
+
+nm -D --defined-only build/libmantyq_eval.so | grep ' T '
+  mantyq_destroy@@MANTYQ_1.0
+  mantyq_flip_weight_bank@@MANTYQ_1.0
+  mantyq_forward_logits@@MANTYQ_1.0
+  mantyq_generate_batch@@MANTYQ_1.0
+  mantyq_get_stats@@MANTYQ_1.0
+  mantyq_init@@MANTYQ_1.0
+  mantyq_run_sandbox@@MANTYQ_1.0
+  mantyq_stage_weights_async@@MANTYQ_1.0
 ```
 
-Both built 2x back-to-back bit-identically with `make package-cluster` from commit `8692ec9`.
+## offline expiry semantics
 
+`make release-eval` embeds two compile-time constants (`MANTYQ_EVAL_ID` and `MANTYQ_EVAL_EXPIRY_EPOCH`) checked inside `mantyq_init()` against `clock_gettime(CLOCK_REALTIME)` with zero network calls:
+
+- **active window** (e.g. `MANTYQ_EVAL_EXPIRY_EPOCH=1893456000`): initializes normally and returns `MANTYQ_OK (0)`.
+- **expired window** (e.g. `MANTYQ_EVAL_EXPIRY_EPOCH=1`): refuses initialization before GPU allocation, prints `mantyq_init: eval build expired (...)`, sets `*out_eng = NULL`, and returns `MANTYQ_ERR_EXPIRED (-9)`.
+
+Eval binary requests -> `srijaan@proton.me`
