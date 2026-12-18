@@ -1,11 +1,12 @@
-# mantyq-eval SHA-256 checksums (commit 66ccb79)
-# Per-evaluation libmantyq_eval.so SHA-256 digests are issued alongside each air-gapped
-# eval binary (each build embeds a unique MANTYQ_EVAL_ID and MANTYQ_EVAL_EXPIRY_EPOCH).
-ef44a805aba72ee159a2e86d7cd1310d7347be4363a2bfea09e1521d266a9d39  include/mantyq.h
+# mantyq-eval SHA-256 checksums (commit dd0ca6b)
+# Per-evaluation libmantyq_eval.so / libmantyq_eval_rocm.so SHA-256 digests are issued
+# alongside each air-gapped eval binary (each build embeds a unique MANTYQ_EVAL_ID and MANTYQ_EVAL_EXPIRY_EPOCH).
+60c1e604189f08ca1856f27e07f66a7d7afa7593b4709ed0e9fec0f78261483b  include/mantyq.h
 29bc64a0e31c672ab1d7d0f3215d89248f76b4a4cf6627cc77ff9d995b50f2f5  receipts/g4_coder7b_parity.json
 09417a2204cc2691c9f42520d615556072346275339c53ec3c084104f815fe2e  receipts/g4_coder7b_vs_vllm.json
 62642e150b5399ff373f92dbe0c2735c23d64987eede76a74db968acfed54ff2  receipts/g4_coder14b_parity.json
 42ca8c3fd8a034418d03c405be6e873202e10063e50ab9fe2e0d3cfc79e8ae13  receipts/g4_coder14b_vs_vllm.json
-f5310c128ba2d1b340f5732902193aa35462219f8c58ce272c5c1fc3d2ad562f  receipts/local_tcb_hostile.json
-731424e3358bc8dec8d906e655a19b29fb3d9e51b3d53700bc18fa57a46f0d11  receipts/local_tcb_bench.json
-878bc4197bbc720261023cebe85ebe82f5fad78dd38e925463d5eff37f0a7b7a  receipts/local_fuzz_stats.txt
+9b6c231504f70a6679c06ccfd2b2b71fd438b452d21df21c457a12ea577f78a7  receipts/local_microvm_bench.json
+77680863d854891b498c012687292ab552ac63a09cc5f52e4250abdd5f9cbe67  receipts/local_tcb_hostile.json
+79f0a5ac2f568f8e69e7900ac60c9edb3cb78c268913f2164bba484add45cecc  receipts/local_tcb_bench.json
+b557a3818493c0061fd9b840c605623018c84bd34ae848d9ffe42cd21d90b5e5  receipts/local_fuzz_stats.txt

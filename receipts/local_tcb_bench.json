@@ -1,14 +1,14 @@
 {
   "kvm_iters": 200,
-  "kvm_cold_start_ms": 12.650,
-  "kvm_exec_p50_us": 10.68,
-  "kvm_exec_p99_us": 16.92,
-  "kvm_reset_p50_us": 12.00,
-  "kvm_reset_p99_us": 34.79,
+  "kvm_cold_start_ms": 11.685,
+  "kvm_exec_p50_us": 11.33,
+  "kvm_exec_p99_us": 22.52,
+  "kvm_reset_p50_us": 13.47,
+  "kvm_reset_p99_us": 27.28,
   "ns_iters": 30,
-  "ns_cold_start_ms": 2.337,
-  "ns_exec_p50_us": 1907.77,
-  "ns_exec_p99_us": 2911.30,
-  "ns_reset_p50_us": 13.77,
-  "ns_reset_p99_us": 19.19
+  "ns_cold_start_ms": 2.666,
+  "ns_exec_p50_us": 1720.44,
+  "ns_exec_p99_us": 2224.95,
+  "ns_reset_p50_us": 9.04,
+  "ns_reset_p99_us": 17.19
 }

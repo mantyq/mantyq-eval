@@ -1,35 +1,39 @@
 # architecture
 
-`mantyq` (`commit 66ccb79`) is a clean-room C11, CUDA, and `/dev/kvm` runtime for closed-loop RLVR coding pipelines. Total runtime footprint is `2,990` raw LOC in `core/` (`+ 129` LOC in [`include/mantyq.h`](../include/mantyq.h)) and `1,364` code LOC (`1,625` raw LOC) in `tcb/`. Zero Python, PyTorch, or Docker inside the runtime; zero hot-path `malloc`/`cudaMalloc`.
+`mantyq` (`commit dd0ca6b`) is a clean-room C11, unified CUDA/HIP, and `/dev/kvm` runtime for closed-loop RLVR coding pipelines. Total runtime footprint is `3,754` raw LOC in `core/` (one `core/engine.cu` + `core/gpu_compat.h` + `core/loader.c`; `+ 207` LOC in [`include/mantyq.h`](../include/mantyq.h)) and `1,777` code LOC (`2,047` raw LOC) in `tcb/`. Zero Python, PyTorch, or Docker inside the runtime; zero hot-path `malloc`/`cudaMalloc`/`hipMalloc`.
 
 ```text
 pcie h2d (13.6 gb/s) / gpu d2d (484.7 gb/s) -> [bank 1] (inactive)
                                                    |
-decode (cuda graph, uint4 gqa) -> [atomic flip: 0.69-2.49 us] -> [bank 1 live]
+decode (cuda/hip graph, uint4 gqa) -> [atomic flip: 0.69-2.49 us] -> [bank 1 live]
                                                    |
                                        AF_UNIX SOCK_SEQPACKET
                                                    |
-tcb/ worker (1,364 code loc) -> /dev/kvm + avx2 4k restore (12.00 us p50)
+tcb/ worker (1,777 code loc) -> /dev/kvm (linux 6.12 microvm: 39.67 ms pytest / 63.18 ms gcc, 1.95 ms avx2 wipe | flat guest: 13.47 us p50)
 ```
 
-## `core/` — dual-bank CUDA inference (`2,990` raw LOC)
+## `core/` — unified CUDA/HIP dual-bank decode, shared-prefix GRPO, & exact FP32 logprobs (`3,754` raw LOC)
 
-- **Dual-bank fused weight slabs:** Allocates two contiguous FP16 weight banks in VRAM (`bank[0]`, `bank[1]`), packing `[W_q; W_k; W_v]`, `[b_q; b_k; b_v]`, and `[W_gate; W_up]` contiguously per layer to cut `7 -> 4` `cuBLASLt` GEMMs/layer while preserving per-tensor sub-offsets for incremental or PyTorch GPU-to-GPU D2D slice updates. Supports untied `lm_head.weight` (`tie_word_embeddings=false`) and multi-shard HuggingFace `.safetensors` (`model.safetensors.index.json`).
-- **Exact Qwen2.5 numerical invariants:** Uses `CUBLAS_COMPUTE_32F` + `CUBLASLT_EPILOGUE_BIAS` so Qwen2.5's `+-316` Q/K/V bias addition runs in FP32 inside the GEMM epilogue prior to FP16 output, preventing BF16/FP16 cancellation drift. Precomputes an FP64->FP32 RoPE table once at init (eliminating per-step FP64 `sincos()` stalls) and stores KV in transposed `[L, B, nKV, max_seq, D]` layout for contiguous 256-byte bursts.
-- **Batched prefill & zero-spill decode:** Packs active prompts into ragged batched prefill rows for single-shot Tensor Core GEMMs and vectorized 128-bit (`uint4`) causal prefill attention. Decode uses zero-spill fused residual+RMSNorm, `uint4` `exp2f` online-softmax GQA decode attention (`47-64` regs, `0` stack spills), cold-GDDR7 slice-stepping `cuBLASLt` autotuning (`64 MiB` workspace), and pre-captured CUDA graphs with baked bank index (`exec[0]`/`exec[1]`, `0` recaptures, `0` Copy-Engine lock contention on live flips).
-- **Overlapped weight ingress (zero-drain async RLVR):** Double-buffered pinned PCIe H2D staging (`13.60-13.67 GB/s`, in-place GPU BF16->FP16 conversion, `madvise(MADV_DONTNEED)` keeping host RSS near `1.25 GiB`) or direct in-VRAM PyTorch GPU-to-GPU D2D staging (`466.53-484.67 GB/s`) runs on a dedicated copy stream while active decode executes, flipping atomically at a decode step boundary in `0.69-0.76 us` (D2D) / `1.77-2.49 us` (PCIe). Built specifically for asynchronous / streaming RLVR: eliminates the stop-the-world batch-drain bubble where fast trajectories idle while long CoT stragglers finish before an NCCL weight swap.
+- **Dual-bank fused weight slabs (verified live on Blackwell `sm_120`, `commit 66ccb79`):** Allocates two contiguous FP16 weight banks in VRAM (`bank[0]`, `bank[1]`), packing `[W_q; W_k; W_v]`, `[b_q; b_k; b_v]`, and `[W_gate; W_up]` contiguously per layer to cut `7 -> 4` `cuBLASLt`/`hipBLASLt` GEMMs/layer while preserving per-tensor sub-offsets for incremental or PyTorch GPU-to-GPU D2D slice updates. Supports untied `lm_head.weight` (`tie_word_embeddings=false`) and multi-shard HuggingFace `.safetensors` (`model.safetensors.index.json`).
+- **Exact Qwen2.5 numerical invariants:** Uses `CUBLAS_COMPUTE_32F` + `CUBLASLT_EPILOGUE_BIAS` so Qwen2.5's `+-316` Q/K/V bias addition runs in FP32 inside the GEMM epilogue prior to FP16 output, preventing BF16/FP16 cancellation drift. Precomputes an FP64->FP32 RoPE table once at init and stores KV in transposed `[L, B, nKV, max_seq, D]` layout for contiguous 256-byte bursts.
+- **Batched prefill, zero-spill decode & overlapped ingress:** Packs active prompts into ragged batched prefill rows and vectorized 128-bit (`uint4`) causal attention; decode uses zero-spill fused residual+RMSNorm, `uint4` `exp2f` online-softmax GQA decode attention (`47-64` regs, `0` stack spills), and pre-captured CUDA graphs with baked bank index (`exec[0]`/`exec[1]`, `0` recaptures, `0` Copy-Engine lock contention). Streams weights asynchronously via double-buffered pinned PCIe H2D (`13.60-13.67 GB/s`, in-place GPU BF16->FP16, `madvise(MADV_DONTNEED)` keeping host RSS at `~1.25 GiB`) or GPU D2D (`466.53-484.67 GB/s`), flipping atomically at a decode step boundary in `0.69-0.76 us` (D2D) / `1.77-2.49 us` (PCIe) to eliminate the async/streaming RLVR batch-drain bubble.
+- **Unified CUDA/HIP, shared-prefix GRPO, deterministic `top_p` + FP32 logprobs, & FP8 metadata (`commit dd0ca6b`, locally verified, pending MI300X silicon):**
+  - Unified `core/gpu_compat.h` compiling one `core/engine.cu` across `Wave32` CUDA (`nvcc`/`cuBLASLt`) and `Wave64` ROCm (`hipcc`/`hipBLASLt` for CDNA3 `gfx942` & CDNA4 `gfx950`), with `make release-eval-rocm` (`-fno-gpu-rdc`, `-fvisibility=hidden`, stripped).
+  - `mantyq_prefill_prefix` / `mantyq_generate_grpo`: shared-prefix KV (`[L, 1, nKV, T, D]` for `T=2048/4096`, `G=1..64` rollouts sharing one prompt prefill with private suffix KV to offset dual-bank weight VRAM).
+  - `mantyq_generate_batch_logprobs` / `mantyq_generate_grpo`: deterministic stateless counter PRNG + zero-scratch binary-search `top_p` + exact FP32 per-token logprobs (`(logits[tok] * inv_temp) - logsumexp(logits * inv_temp)`, matching `F.log_softmax(logits / T)`).
+  - Backward-compatible FP8 (`MANTYQ_DTYPE_FP8_E4M3FN` 128x128 & `MANTYQ_DTYPE_FP8_E4M3FNUZ` per-tensor) bank layout metadata (`15.23 GB` FP16 / `8.71 GB` FP8 on 7B).
 
-## `tcb/` — process-isolated security TCB (`1,364` code / `1,625` raw LOC)
+## `tcb/` — `/dev/kvm` Linux 6.12 microVM snapshot & flat-guest worker (`1,777` code / `2,047` raw LOC)
 
-Five minimal files (`ipc.h` 117, `page_ops.S` 101, `vmm_kvm.c` 691, `vmm_ns.c` 249, `vmm_client.c` 206 code LOC; `make check-tcb`: PASS `<= 2,500` code / `<= 3,000` raw), compiled with `-std=c11 -O3 -Wall -Wextra -Werror -Wconversion -Wshadow -fstack-protector-strong -D_FORTIFY_SOURCE=2`:
+Five minimal files (`vmm_kvm.c` 1,030, `vmm_client.c` 256, `vmm_ns.c` 249, `ipc.h` 141, `page_ops.S` 101 code LOC; `make check-tcb`: PASS `<= 2,500` code / `<= 3,000` raw), compiled with `-std=c11 -O3 -Wall -Wextra -Werror -Wconversion -Wshadow -fstack-protector-strong -D_FORTIFY_SOURCE=2`:
 
-- **Process isolation:** Launched via `socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC)` + `posix_spawn` passing only FD `3` (never raw `fork()` inheriting CUDA/mmap state). Worker drops privileges and installs a strict `seccomp-bpf` allowlist (`SECCOMP_RET_KILL_PROCESS` default) after Phase 1 VM snapshot init and permanent closure of `/dev/kvm` and guest image FDs.
-- **Dirty-page reset & guest payload scope:** Enforces overflow-proof guest memory bounds on every PIO exit, aborts on any exit other than PIO `OUT 0x500` (done) / `0x501` (fault), kills runaway code via race-free `vcpu_run->immediate_exit` + `tgkill(SIGUSR1)` watchdog, and resets dirty 4K pages via `KVM_GET_DIRTY_LOG` + `__builtin_ctzll` + static x86_64 GAS AVX2 `mantyq_restore_page_4k`. Current `10.68 us` exec / `12.00 us` reset receipts measure **flat bare-metal x86-64 guest payloads** (compiled C / algorithmic / WASM verifiers), not a booted Linux guest kernel running `pytest`, `gcc`, or `rustc` over multi-file git repos; pre-booted Linux microVM snapshot restore over the same AVX2 4K dirty-page loop is the next `tcb/` milestone for full POSIX repo grading.
-- **Fallback & respawn:** Ships `mantyq-ns` (Linux namespaces + `seccomp-bpf` + `rlimit` + `SIGKILL` watchdog over the same `SOCK_SEQPACKET` protocol) for hosts without `/dev/kvm`. Client detects worker death/`SIGSYS`, returns `MANTYQ_SANDBOX_VIOLATION`, and respawns cleanly.
+- **Process isolation:** Launched via `socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC)` + `posix_spawn` passing only FD `3` (never raw `fork()` inheriting GPU/mmap state). Worker drops privileges and installs a strict `seccomp-bpf` allowlist (`SECCOMP_RET_KILL_PROCESS` default) after Phase 1 VM snapshot init and permanent closure of `/dev/kvm` and guest image FDs.
+- **Mode 1 — Linux 6.12 microVM snapshot (`pytest 8.3.4` + `gcc 14.2.0`):** Direct 64-bit Linux kernel boot (zero PCI/ACPI/virtio, flat MMIO ring at `0x30000000`, PIO `0x501`/`0x502`) with a pre-warmed Python/`pytest` zygote frozen before `PIO 0x501`. Static x86_64 GAS AVX2 `mantyq_restore_page_4k` (with `MADV_DONTNEED` overflow guard) wipes `/work`+`/etc` and the live Python interpreter heap (`builtins`, `sys.modules`) bit-for-bit back to the snapshot in `1.95 ms` p50 / `2.93 ms` p99 (`0/60` state bleed). Exposed to `veRL`, `vime`, and `slime` via `outer/verl_sandbox_reward.py` (`compute_score()`).
+- **Mode 2 — Flat bare-metal x86-64 guest & NS fallback:** `13.47 us` p50 / `27.28 us` p99 reset (`11.33 us` exec p50, `11.685 ms` cold start, `200` iters) for flat compiled C/algorithmic payloads, plus `mantyq-ns` (Linux namespaces + `seccomp-bpf` + `rlimit` + `SIGKILL` watchdog over the same `SOCK_SEQPACKET` protocol) for hosts without `/dev/kvm`.
 
-## verified receipts (`commit 66ccb79`)
+## verified receipts
 
-### GPU host — NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `97,887 MiB` VRAM, CUDA `13.0`) vs `vLLM 0.35.0` (`FLASHINFER` XQA, FP16)
+### 1. Live GPU silicon (`commit 66ccb79`) — NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `97,887 MiB` VRAM, CUDA `13.0`) vs `vLLM 0.35.0` (`FLASHINFER` XQA, FP16)
 
 | Metric | 7B Mantyq | 7B vLLM `0.35.0` | 14B Mantyq | 14B vLLM `0.35.0` |
 | :--- | :---: | :---: | :---: | :---: |
@@ -50,24 +54,44 @@ Five minimal files (`ipc.h` 117, `page_ops.S` 101, `vmm_kvm.c` 691, `vmm_ns.c` 2
 
 Raw receipts: [`g4_coder7b_parity.json`](../receipts/g4_coder7b_parity.json), [`g4_coder7b_vs_vllm.json`](../receipts/g4_coder7b_vs_vllm.json), [`g4_coder14b_parity.json`](../receipts/g4_coder14b_parity.json), [`g4_coder14b_vs_vllm.json`](../receipts/g4_coder14b_vs_vllm.json).
 
-### TCB host — Linux `/dev/kvm`, Intel Core i5-8265U (4C/8T)
+### 2. Live `/dev/kvm` silicon (`commit dd0ca6b`) — Intel Core i5-8265U, Linux `6.19.10-300.fc44.x86_64`
 
-- `make check-tcb`: `1,364` code LOC / `1,625` raw LOC (`PASS`).
-- Hostile suite ([`local_tcb_hostile.json`](../receipts/local_tcb_hostile.json)): `6/6` KVM hostile + NS fallback pass (`failures=0`), infinite loop killed `50.080 ms` (`50 ms` timeout), `757`-page RAM spray bit-identical restore `0.630 ms` (`0xb1c84d1132e04a3f`), `3/3` OOB PIO `0x500` blocked (`-7`), MMIO/PIO/`0x501` clean reset (`-8/-8/-7`), `openat` killed with `SIGSYS (31)` + clean respawn, `0/128` B state leak.
-- Microbenchmark ([`local_tcb_bench.json`](../receipts/local_tcb_bench.json)): KVM reset `12.00 us` p50 / `34.79 us` p99 (`200` iters, exec `10.68`/`16.92 us`, cold start `12.650 ms`); NS fallback reset `13.77 us` p50 / `19.19 us` p99 (`30` iters, cold start `2.337 ms`).
-- Fuzzing ([`local_fuzz_stats.txt`](../receipts/local_fuzz_stats.txt)): `47,398,956` runs in `61 s` (`777,032 exec/s`, `486 MiB` peak RSS, `0` crashes) under `libFuzzer` + ASan/UBSan.
+#### Linux 6.12 microVM snapshot vs Docker ([`local_microvm_bench.json`](../receipts/local_microvm_bench.json))
 
-## caveats & roadmap
+| Metric | Mantyq KVM microVM (`dd0ca6b`) | `docker run --rm --network=none` | Delta / Host tmpdir |
+| :--- | :---: | :---: | :---: |
+| Isolation boundary | Hardware VM (separate Linux 6.12 kernel) | Shared host kernel (`ns + cgroups`) | Host tmpdir: none |
+| `pytest 8.3.4` wall p50 (30 runs) | `39.67 ms` (`37.35 ms` exec + `2.33 ms` reset, `2,667` dirty pages) | `550.65 ms` (p99 `687.97 ms`) | **`13.88x` faster** *(host py: `31.28 ms`, no pytest)* |
+| `gcc 14.2.0 -O2` C11 wall p50 (30 runs) | `63.18 ms` (`60.82 ms` exec + `1.90 ms` reset, `2,115` dirty pages) | `359.19 ms` (p99 `465.42 ms`) | **`5.69x` faster** *(host disk/glibc: `69.3 ms`\*)* |
+| Combined 60-run AVX2 dirty-page reset | `1.95 ms` p50 / `2.93 ms` p99 (`2,391` mean dirty pages) | N/A | Cold start `2,299.65 ms`, peak RSS `366.96 MiB` |
+| Heap + FS state bleed (60 runs) | `0 / 60` (`builtins` heap + `/work`) | `0` (ephemeral) | `60/60` checks passed |
+| `verl_sandbox_reward.py --self-test` | `9/9` live `/dev/kvm` pass | N/A | `250.1 ms` on `250 ms` inf-loop timeout; 128-proc fork+mem bomb wiped `22.5 ms`; `/work`+`/etc/hosts` tamper wiped `0.238 ms` |
 
-- **VRAM & sync-vs-async tradeoff:** Mantyq commits `2x` weight banks in VRAM (`30.46 GB` 7B, `59.08 GB` 14B) plus a fixed KV cache to guarantee `0.69-2.49 us` atomic flips with `0` graph recaptures. vLLM's `~86 GiB` footprint reflects `--gpu-memory-utilization 0.90` PagedAttention KV pre-reservation, not minimum model memory. In standard synchronous GRPO with 20-60 s rollouts, a ~200 ms NCCL broadcast is minor; dual-bank pays for itself in continuous no-drain async RLVR (eliminating the batch-drain bubble while long CoT stragglers finish) and on high-HBM cards (192 GB MI300X / 288 GB MI355X).
+#### Security TCB, flat-guest KVM, hostile suite, & fuzz soak (`commit dd0ca6b`)
+
+- `make check-tcb`: `1,777` code LOC / `2,047` raw LOC (`vmm_kvm.c` 1,030, `vmm_client.c` 256, `vmm_ns.c` 249, `ipc.h` 141, `page_ops.S` 101; `PASS`).
+- Hostile suite ([`local_tcb_hostile.json`](../receipts/local_tcb_hostile.json)): `6/6` KVM hostile + NS fallback pass (`failures=0`), infinite loop killed `50.087 ms` (wall `50.192 ms`, `50 ms` timeout), `757`-page RAM spray bit-identical restore `0.435 ms` (`0xb1c84d1132e04a3f`), `3/3` OOB PIO `0x500` blocked, MMIO/PIO/`0x501` clean reset (`-8/-8/-7`), `openat` killed with `SIGSYS (31)` + clean respawn, `0/128` B state leak.
+- Flat-guest microbenchmark ([`local_tcb_bench.json`](../receipts/local_tcb_bench.json)): KVM reset `13.47 us` p50 / `27.28 us` p99 (`200` iters, exec `11.33`/`22.52 us`, cold start `11.685 ms`); NS fallback reset `9.04 us` p50 / `17.19 us` p99 (`30` iters, exec `1,720.44`/`2,224.95 us`, cold start `2.666 ms`).
+- Fuzzing ([`local_fuzz_stats.txt`](../receipts/local_fuzz_stats.txt)): `25,994,291` runs in `31 s` (`838,525 exec/s`, `487 MiB` peak RSS, `0` crashes) under `libFuzzer` + ASan/UBSan.
+
+### 3. Locally verified, pending MI300X silicon (`commit dd0ca6b`, `make test-core-local`)
+
+- Strict `g++ -Wall -Wextra -Werror` dual-backend syntax/typecheck: CUDA (`Wave32`), ROCm CDNA3 `gfx942` (`Wave64`, FNUZ), ROCm CDNA4 `gfx950` (`Wave64`, OCP FP8).
+- Wave32/Wave64 reductions (`64..512` + subwarp16).
+- Shared-prefix GRPO KV parity: `T=2048+128, G=16` (`max_abs_err=1.243e-08`) and `T=4096+128, G=16` (`max_abs_err=7.840e-09`).
+- Deterministic binary-search `top_p` + exact FP32 logprobs on `V=152,064` (`+-316` logits, `max_lp_err=2.532e-06` vs FP64 `F.log_softmax`).
+- FP8 (`e4m3fn` 128x128 & `e4m3fnuz` per-tensor) bank layout metadata (`15.23 GB` FP16 / `8.71 GB` FP8 on 7B, `scales=1,605,632 B`).
+
+## honest caveats & roadmap
+
+- **VRAM & sync-vs-async tradeoff:** Mantyq commits `2x` weight banks in VRAM (`30.46 GB` 7B, `59.08 GB` 14B) plus KV cache to guarantee `0.69-2.49 us` atomic flips with `0` graph recaptures. vLLM's `~86 GiB` footprint reflects `--gpu-memory-utilization 0.90` PagedAttention KV pre-reservation, not minimum model memory. In standard synchronous GRPO with 20-60 s rollouts, a ~200 ms NCCL broadcast is minor; dual-bank pays for itself in continuous no-drain async RLVR (eliminating the batch-drain bubble while long CoT stragglers finish) and on high-HBM cards (192 GB MI300X / 288 GB MI355X).
 - **Weight reload scope:** vLLM's `5.87 s` / `11.95 s` numbers measure stop-the-world disk `reload_weights()`. Production RL frameworks push weights via NCCL/IPC in hundreds of ms (still requiring a batch-drain + stop-the-world barrier vs Mantyq's `0.69-0.76 us` overlapped D2D flip).
-- **KVM guest scope:** The `10.68 us` exec / `12.00 us` reset receipts measure flat bare-metal x86-64 guest payloads (compiled C / algorithmic / WASM verifiers), not a booted Linux guest kernel running `pytest`, `gcc`, or `rustc` over multi-file git repos. Pre-booted Linux microVM snapshot restore over the same AVX2 4K dirty-page loop is the next `tcb/` milestone for full POSIX repo grading.
-- **Separate hosts:** The cloud Blackwell `sm_120` container did not expose `/dev/kvm`, so GPU and KVM suites ran on separate machines.
-- **Next closed-loop RLVR milestone:**
-  1. `T=2048/4096` shared-prefix GRPO KV (`G=8..64` rollouts sharing one prompt prefill, cutting KV VRAM to offset dual-bank overhead).
+- **MicroVM `gcc` caveat:** Alpine Linux 6.12 microVM `gcc` (`63.18 ms`) compiles in RAM tmpfs against `musl`, whereas unisolated Fedora host `gcc` (`69.3 ms`) compiles against disk/`glibc`. The apples-to-apples isolation comparison is against Alpine `docker run --rm --network=none` (`359.19 ms`, `5.69x` slower for `gcc`; `550.65 ms`, `13.88x` slower for `pytest`).
+- **Separate hosts:** The cloud Blackwell `sm_120` container did not expose `/dev/kvm`, so live GPU (`66ccb79`) and `/dev/kvm` (`dd0ca6b`) suites ran on separate machines.
+- **Shipped vs next:** Shipped & verified in `dd0ca6b`: live `/dev/kvm` Linux 6.12 microVM `pytest`/`gcc` grading + `outer/verl_sandbox_reward.py`, plus locally verified unified HIP/Wave64, shared-prefix GRPO KV (`T=2048/4096`), deterministic binary-search `top_p` + exact FP32 logprobs, and FP8 bank layout metadata. Next:
+  1. Live single-card 192 GB AMD Instinct MI300X (`gfx942`) dual-bank `Qwen2.5-Coder-32B-Instruct` FP16 (`~131 GB` HBM3 + `~61 GB` KV, zero TP) + co-located EPYC `/dev/kvm` on one bare-metal host.
   2. Paged KV + continuous iteration-level batching for heavy-tailed CoT lengths.
-  3. Temperature/top-p sampling with exact FP32 per-token logprobs.
-  4. Unified HIP/`hipBLASLt` + native Wave64 port (`gfx942`/`gfx950`) for single-card 192 GB AMD Instinct MI300X running dual-bank `Qwen2.5-Coder-32B-Instruct` FP16 (`~131 GB` HBM3 + `~61 GB` KV, zero TP) + co-located EPYC `/dev/kvm` on one bare-metal host.
-  5. Pre-booted Linux microVM snapshot restore in `tcb/`, FP8 (`e4m3fn` / `e4m3fnuz`), sparse MoE, and multi-GPU NCCL/RCCL weight ingress.
+  3. FP8 GEMMs (`e4m3fn` / `e4m3fnuz`).
+  4. Multi-GPU NCCL/RCCL weight sync & sparse MoE.
 
 Eval binary requests -> `srijaan@proton.me`

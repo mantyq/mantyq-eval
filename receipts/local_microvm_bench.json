@@ -1,0 +1,63 @@
+{
+  "suite": "local_microvm_bench",
+  "host": {
+    "platform": "Linux-6.19.10-300.fc44.x86_64-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "kernel": "6.19.10-300.fc44.x86_64"
+  },
+  "mantyq_kvm_microvm_snapshot": {
+    "cold_start_ms": 2299.65,
+    "total_runs": 60,
+    "state_bleed_checks_passed": 60,
+    "state_bleed_failures": 0,
+    "peak_vmm_rss_mib": 366.96,
+    "pytest": {
+      "runs": 30,
+      "exec_p50_ms": 37.347,
+      "exec_p95_ms": 38.119,
+      "exec_p99_ms": 38.124,
+      "reset_p50_ms": 2.333,
+      "reset_p95_ms": 2.806,
+      "reset_p99_ms": 2.93,
+      "wall_p50_ms": 39.672,
+      "mean_dirty_pages": 2666.5
+    },
+    "gcc_c11": {
+      "runs": 30,
+      "exec_p50_ms": 60.822,
+      "exec_p95_ms": 70.532,
+      "exec_p99_ms": 79.979,
+      "reset_p50_ms": 1.903,
+      "reset_p95_ms": 2.171,
+      "reset_p99_ms": 2.185,
+      "wall_p50_ms": 63.177,
+      "mean_dirty_pages": 2115.2
+    },
+    "combined_reset": {
+      "reset_p50_ms": 1.954,
+      "reset_p95_ms": 2.626,
+      "reset_p99_ms": 2.93,
+      "mean_dirty_pages": 2390.8
+    }
+  },
+  "baseline_host_tmpdir": {
+    "label": "host_subprocess_clean_tmpdir",
+    "isolation": "none (shared host kernel/FS/network)",
+    "caveat": "Alpine microVM gcc compiles in RAM tmpfs against musl, whereas Fedora host gcc compiles against disk/glibc",
+    "host_has_pytest": false,
+    "pytest_or_py_wall_p50_ms": 31.277,
+    "pytest_or_py_wall_p99_ms": 47.015,
+    "gcc_c11_wall_p50_ms": 69.277,
+    "gcc_c11_wall_p99_ms": 73.057
+  },
+  "baseline_docker_run_rm": {
+    "available": true,
+    "label": "docker_run_rm_alpine_network_none",
+    "isolation": "linux namespaces + cgroups (shared host kernel)",
+    "runs_each": 10,
+    "pytest_wall_p50_ms": 550.651,
+    "pytest_wall_p99_ms": 687.965,
+    "gcc_c11_wall_p50_ms": 359.188,
+    "gcc_c11_wall_p99_ms": 465.417
+  }
+}
