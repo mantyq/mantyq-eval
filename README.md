@@ -7,11 +7,12 @@ Source code stays private. Eval ships as air-gapped native binaries (`libmantyq_
 ## files
 
 - [`include/mantyq.h`](include/mantyq.h) -> public C11 ABI header (`207` LOC, `14` `mantyq_*` functions, `MANTYQ_ERR_EXPIRED = -9`)
+- [`outer/verl_sandbox_reward.py`](outer/verl_sandbox_reward.py) -> zero-dep Python `ctypes` `MantyqCodeVerifier` + `compute_score()` bridge over [`include/mantyq.h`](include/mantyq.h) for `veRL` / `vime` / `slime`
 - [`scripts/verify.sh`](scripts/verify.sh) -> offline ELF, ABI symbol (`14/14` `MANTYQ_1.0`), `DT_NEEDED`, CUDA `PTX=0`/SASS, ROCm zero-bitcode, and host probe (no root, no Python, no network)
 - [`docs/verify.md`](docs/verify.md) -> how to run `verify.sh`, expected outputs, and offline NDA eval-window guard semantics
 - [`docs/architecture.md`](docs/architecture.md) -> `core/` and `tcb/` internals, full benchmark tables, honest caveats, and MI300X roadmap
 - [`receipts/`](receipts/) -> 8 verified JSON/txt hardware receipts (4 Blackwell `sm_120` `66ccb79` GPU receipts + 4 `/dev/kvm` `dd0ca6b` microVM/TCB/fuzz receipts)
-- [`SHA256SUMS`](SHA256SUMS) -> checksums for public header and all 8 receipts (per-build eval `.so` digests ship with each eval binary)
+- [`SHA256SUMS`](SHA256SUMS) -> checksums for public header, reward bridge, and all 8 receipts (per-build eval `.so` digests ship with each eval binary)
 
 ## run
 
@@ -50,7 +51,7 @@ flip_ms = C.c_double()
 assert lib.mantyq_flip_weight_bank(eng, C.byref(flip_ms)) == 0
 ```
 
-## RLVR reward bridge (`outer/verl_sandbox_reward.py`)
+## RLVR reward bridge ([`outer/verl_sandbox_reward.py`](outer/verl_sandbox_reward.py))
 
 Zero-dep Python `ctypes` drop-in for `veRL`, `vime`, and `slime` backed by the `/dev/kvm` Linux 6.12 microVM pool:
 

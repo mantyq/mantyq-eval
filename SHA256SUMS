@@ -2,6 +2,7 @@
 # Per-evaluation libmantyq_eval.so / libmantyq_eval_rocm.so SHA-256 digests are issued
 # alongside each air-gapped eval binary (each build embeds a unique MANTYQ_EVAL_ID and MANTYQ_EVAL_EXPIRY_EPOCH).
 60c1e604189f08ca1856f27e07f66a7d7afa7593b4709ed0e9fec0f78261483b  include/mantyq.h
+209140f342250d20ae9b296015c4f171a134fa1c66534f96fa1d0b15650be639  outer/verl_sandbox_reward.py
 29bc64a0e31c672ab1d7d0f3215d89248f76b4a4cf6627cc77ff9d995b50f2f5  receipts/g4_coder7b_parity.json
 09417a2204cc2691c9f42520d615556072346275339c53ec3c084104f815fe2e  receipts/g4_coder7b_vs_vllm.json
 62642e150b5399ff373f92dbe0c2735c23d64987eede76a74db968acfed54ff2  receipts/g4_coder14b_parity.json
